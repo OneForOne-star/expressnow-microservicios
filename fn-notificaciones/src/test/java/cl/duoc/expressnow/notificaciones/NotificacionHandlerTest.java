@@ -120,6 +120,28 @@ class NotificacionHandlerTest {
     }
 
     @Test
+    void comentarioLargoSeRecortaA200Caracteres() {
+        StringBuilder larga = new StringBuilder();
+        for (int i = 0; i < 25; i++) {
+            larga.append("0123456789");
+        }
+        String body = "{\"envioId\":10,\"codigoSeguimiento\":\"EXN-ABCD2345\",\"estado\":\"EN_RUTA\","
+                + "\"descripcion\":\"" + larga + "\"}";
+        EnviosClient registrador = new EnviosClient() {
+            @Override
+            public Resultado actualizarEstado(long envioId, String estado, String comentario) {
+                envios.llamadas.add(String.valueOf(comentario.length()));
+                return Resultado.ACTUALIZADO;
+            }
+        };
+        SQSBatchResponse r = new NotificacionHandler(registrador, notificador)
+                .handleRequest(evento(crudo("m1", 10, body)), null);
+
+        assertTrue(r.getBatchItemFailures().isEmpty());
+        assertEquals(List.of("200"), envios.llamadas);
+    }
+
+    @Test
     void jsonInvalidoSeMarcaComoFallido() {
         SQSBatchResponse r = handler.handleRequest(evento(crudo("x1", 10, "{esto no es json")), null);
 
@@ -148,6 +170,7 @@ class NotificacionHandlerTest {
         assertEquals(EnviosClient.Resultado.ACTUALIZADO, HttpEnviosClient.clasificar(200));
         assertEquals(EnviosClient.Resultado.SIN_CAMBIO, HttpEnviosClient.clasificar(409));
         assertEquals(EnviosClient.Resultado.SIN_CAMBIO, HttpEnviosClient.clasificar(404));
+        assertEquals(EnviosClient.Resultado.SIN_CAMBIO, HttpEnviosClient.clasificar(400));
         assertEquals(EnviosClient.Resultado.ERROR_TEMPORAL, HttpEnviosClient.clasificar(503));
         assertEquals(EnviosClient.Resultado.ERROR_TEMPORAL, HttpEnviosClient.clasificar(429));
         assertEquals(EnviosClient.Resultado.ERROR_TEMPORAL, HttpEnviosClient.clasificar(403));

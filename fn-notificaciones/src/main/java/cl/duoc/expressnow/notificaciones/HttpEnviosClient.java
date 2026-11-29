@@ -52,7 +52,8 @@ public class HttpEnviosClient implements EnviosClient {
         if (status >= 200 && status < 300) {
             return Resultado.ACTUALIZADO;
         }
-        if (status == 404 || status == 409) {
+        // Errores permanentes: reintentar no cambia el resultado
+        if (status == 400 || status == 404 || status == 409 || status == 422) {
             return Resultado.SIN_CAMBIO;
         }
         return Resultado.ERROR_TEMPORAL;

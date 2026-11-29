@@ -92,8 +92,9 @@ public class NotificacionHandler implements RequestHandler<SQSEvent, SQSBatchRes
         // 1) Sincronizar el estado en ms-envios
         Optional<String> estadoEnvio = MapeoEstados.estadoEnvio(evento.estado());
         if (estadoEnvio.isPresent()) {
+            // ms-envios acepta comentarios de hasta 200 caracteres (@Size(max = 200))
             EnviosClient.Resultado r = envios.actualizarEstado(evento.envioId(), estadoEnvio.get(),
-                    "Sincronizado desde seguimiento: " + evento.descripcion());
+                    recortar("Sincronizado desde seguimiento: " + evento.descripcion(), 200));
             log(r == EnviosClient.Resultado.ERROR_TEMPORAL ? "WARN" : "INFO", "Sincronización con ms-envios",
                     Map.of("envioId", evento.envioId(), "estado", estadoEnvio.get(), "resultado", r.name()));
             if (r == EnviosClient.Resultado.ERROR_TEMPORAL) {

@@ -38,7 +38,7 @@ Cómo se trata cada respuesta de ms-envios:
 | Respuesta | Resultado | ¿Se reintenta? |
 | --- | --- | --- |
 | 2xx | `ACTUALIZADO` | No |
-| 404 / 409 | `SIN_CAMBIO` (transición no aplica o ya aplicada) | No |
+| 400 / 404 / 409 / 422 | `SIN_CAMBIO` (error permanente: datos inválidos, transición no aplica o ya aplicada) | No |
 | 5xx, 429, 403, timeout | `ERROR_TEMPORAL` | Sí → DLQ al 3.er intento |
 
 ## Configuración (variables de entorno)
