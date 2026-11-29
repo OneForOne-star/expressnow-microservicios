@@ -1,6 +1,34 @@
-# Base de datos MySQL local para desarrollo (alternativa a Amazon RDS).
-# Levantar con:   docker compose up -d
-# Al crearse el contenedor ejecuta database/01_esquemas_y_usuarios.sql
+# =====================================================================
+# ExpressNow · entorno LOCAL con Docker Compose (EP3 · IE2)
+#
+# Construye las 4 imágenes y levanta MySQL + los 4 microservicios:
+#
+#   docker compose up -d --build
+#   docker compose ps                 # estado y healthchecks
+#   docker compose logs -f ms-envios  # logs de un servicio
+#   docker compose down               # detener (agrega -v para borrar la BD)
+#
+# Endpoints:  http://localhost:8081/api/v1/usuarios
+#             http://localhost:8082/api/v1/envios
+#             http://localhost:8083/api/v1/transportistas
+#             http://localhost:8084/api/v1/seguimientos
+#
+# Para el clúster Docker Swarm en AWS se usa swarm/docker-stack.yml
+# =====================================================================
+name: expressnow
+
+x-ms-comun: &ms-comun
+  restart: unless-stopped
+  depends_on:
+    mysql:
+      condition: service_healthy
+  networks: [expressnow-net]
+  environment: &ms-env
+    DB_HOST: mysql
+    DB_PORT: "3306"
+    DB_SSL_MODE: DISABLED
+    SHOW_SQL: "false"
+
 services:
   mysql:
     image: mysql:8.4
@@ -13,11 +41,64 @@ services:
     volumes:
       - ./database/01_esquemas_y_usuarios.sql:/docker-entrypoint-initdb.d/01_esquemas_y_usuarios.sql:ro
       - expressnow-mysql-data:/var/lib/mysql
+    networks: [expressnow-net]
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-proot_local"]
       interval: 10s
       timeout: 5s
       retries: 10
+
+  ms-usuarios:
+    <<: *ms-comun
+    build: ./ms-usuarios
+    image: expressnow/ms-usuarios:local
+    container_name: ms-usuarios
+    ports: ["8081:8081"]
+    environment:
+      <<: *ms-env
+      DB_USER: ms_usuarios
+      DB_PASSWORD: ms_usuarios_local
+
+  ms-transportistas:
+    <<: *ms-comun
+    build: ./ms-transportistas
+    image: expressnow/ms-transportistas:local
+    container_name: ms-transportistas
+    ports: ["8083:8083"]
+    environment:
+      <<: *ms-env
+      DB_USER: ms_transportistas
+      DB_PASSWORD: ms_transportistas_local
+
+  ms-envios:
+    <<: *ms-comun
+    build: ./ms-envios
+    image: expressnow/ms-envios:local
+    container_name: ms-envios
+    ports: ["8082:8082"]
+    environment:
+      <<: *ms-env
+      DB_USER: ms_envios
+      DB_PASSWORD: ms_envios_local
+      # Comunicación entre contenedores por nombre de servicio (DNS interno de Docker)
+      TRANSPORTISTAS_URL: http://ms-transportistas:8083
+
+  ms-seguimiento:
+    <<: *ms-comun
+    build: ./ms-seguimiento
+    image: expressnow/ms-seguimiento:local
+    container_name: ms-seguimiento
+    ports: ["8084:8084"]
+    environment:
+      <<: *ms-env
+      DB_USER: ms_seguimiento
+      DB_PASSWORD: ms_seguimiento_local
+      # En local no hay cola: los eventos solo se registran en el log.
+      # En AWS se activa con SQS_ENABLED=true y SQS_QUEUE_URL (ver swarm/docker-stack.yml)
+      SQS_ENABLED: "false"
+
+networks:
+  expressnow-net:
 
 volumes:
   expressnow-mysql-data:
