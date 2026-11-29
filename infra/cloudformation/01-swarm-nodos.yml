@@ -1,0 +1,211 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  ExpressNow EP3 - Nodos EC2 del cluster Docker Swarm (1 manager + 1 worker) en la VPC por defecto.
+  Compatible con AWS Academy Learner Lab (usa LabInstanceProfile, sin crear roles IAM).
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC por defecto de la cuenta (el pipeline la obtiene automaticamente)
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Default: vockey
+    Description: Par de llaves para SSH (en Learner Lab es vockey -> labsuser.pem)
+  InstanceType:
+    Type: String
+    Default: t3.medium
+    AllowedValues: [t3.small, t3.medium, t3.large]
+    Description: 4 GB de RAM (t3.medium) alcanzan para 2 replicas de cada microservicio por nodo
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Amazon Linux 2023 (ultima version publicada por AWS)
+  SshCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    AllowedPattern: ^(\d{1,3}\.){3}\d{1,3}/\d{1,2}$
+    Description: >-
+      Origen permitido para SSH (22). Los runners de GitHub Actions no tienen IP fija,
+      por eso el valor por defecto es abierto; la autenticacion es solo con llave privada.
+  RdsSecurityGroupId:
+    Type: String
+    Default: ""
+    Description: Security group de la instancia RDS; si se indica, se permite MySQL (3306) desde los nodos
+
+Conditions:
+  ConectarRds: !Not [!Equals [!Ref RdsSecurityGroupId, ""]]
+
+Resources:
+  # ------------------------------------------------------------------
+  # Security group de los nodos
+  # ------------------------------------------------------------------
+  SwarmSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ExpressNow - nodos Docker Swarm
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - Description: SSH para administracion y despliegue (solo llave privada)
+          IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: !Ref SshCidr
+        - Description: HTTP del proxy de borde (nginx). Exige el header secreto que agrega API Gateway
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: expressnow-swarm-sg
+
+  # Puertos internos de Swarm: solo entre los nodos del mismo security group
+  SwarmGestionIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      Description: Swarm - gestion del cluster (Raft)
+      GroupId: !Ref SwarmSecurityGroup
+      SourceSecurityGroupId: !Ref SwarmSecurityGroup
+      IpProtocol: tcp
+      FromPort: 2377
+      ToPort: 2377
+  SwarmGossipTcpIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      Description: Swarm - descubrimiento de nodos (gossip TCP)
+      GroupId: !Ref SwarmSecurityGroup
+      SourceSecurityGroupId: !Ref SwarmSecurityGroup
+      IpProtocol: tcp
+      FromPort: 7946
+      ToPort: 7946
+  SwarmGossipUdpIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      Description: Swarm - descubrimiento de nodos (gossip UDP)
+      GroupId: !Ref SwarmSecurityGroup
+      SourceSecurityGroupId: !Ref SwarmSecurityGroup
+      IpProtocol: udp
+      FromPort: 7946
+      ToPort: 7946
+  SwarmOverlayIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      Description: Swarm - red overlay (VXLAN)
+      GroupId: !Ref SwarmSecurityGroup
+      SourceSecurityGroupId: !Ref SwarmSecurityGroup
+      IpProtocol: udp
+      FromPort: 4789
+      ToPort: 4789
+
+  # MySQL desde los nodos hacia RDS (sin abrir la base de datos a Internet)
+  RdsDesdeSwarmIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: ConectarRds
+    Properties:
+      Description: MySQL desde los nodos de ExpressNow Swarm
+      GroupId: !Ref RdsSecurityGroupId
+      SourceSecurityGroupId: !Ref SwarmSecurityGroup
+      IpProtocol: tcp
+      FromPort: 3306
+      ToPort: 3306
+
+  # ------------------------------------------------------------------
+  # Plantilla comun: rol de la instancia + IMDSv2
+  # ------------------------------------------------------------------
+  NodoLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: expressnow-swarm-nodo
+      LaunchTemplateData:
+        # LabRole: permite a los contenedores usar ECR, SQS y CloudWatch Logs sin llaves en el codigo
+        IamInstanceProfile:
+          Name: LabInstanceProfile
+        MetadataOptions:
+          HttpTokens: required          # IMDSv2 obligatorio
+          HttpPutResponseHopLimit: 2    # +1 salto para que los contenedores lleguen a los metadatos
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeSize: 20
+              VolumeType: gp2
+              Encrypted: true
+
+  ManagerInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref NodoLaunchTemplate
+        Version: !GetAtt NodoLaunchTemplate.LatestVersionNumber
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyName
+      SecurityGroupIds: [!Ref SwarmSecurityGroup]
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          set -euxo pipefail
+          hostnamectl set-hostname expressnow-manager-1
+          dnf install -y docker
+          mkdir -p /etc/docker
+          echo '{"log-driver":"json-file","log-opts":{"max-size":"10m","max-file":"3"}}' > /etc/docker/daemon.json
+          systemctl enable --now docker
+          usermod -aG docker ec2-user
+          touch /var/lib/expressnow-docker-listo
+      Tags:
+        - Key: Name
+          Value: expressnow-manager-1
+        - Key: SwarmRol
+          Value: manager
+
+  WorkerInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref NodoLaunchTemplate
+        Version: !GetAtt NodoLaunchTemplate.LatestVersionNumber
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyName
+      SecurityGroupIds: [!Ref SwarmSecurityGroup]
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          set -euxo pipefail
+          hostnamectl set-hostname expressnow-worker-1
+          dnf install -y docker
+          mkdir -p /etc/docker
+          echo '{"log-driver":"json-file","log-opts":{"max-size":"10m","max-file":"3"}}' > /etc/docker/daemon.json
+          systemctl enable --now docker
+          usermod -aG docker ec2-user
+          touch /var/lib/expressnow-docker-listo
+      Tags:
+        - Key: Name
+          Value: expressnow-worker-1
+        - Key: SwarmRol
+          Value: worker
+
+  # IP elastica: la IP del manager no cambia al detener/iniciar el laboratorio.
+  # API Gateway apunta a esta IP.
+  ManagerEip:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      InstanceId: !Ref ManagerInstance
+      Tags:
+        - Key: Name
+          Value: expressnow-manager-eip
+
+Outputs:
+  ManagerPublicIp:
+    Description: IP publica fija (Elastic IP) del manager
+    Value: !Ref ManagerEip
+  ManagerPrivateIp:
+    Description: IP privada del manager (advertise-addr de Swarm)
+    Value: !GetAtt ManagerInstance.PrivateIp
+  WorkerPublicIp:
+    Description: IP publica del worker (cambia si el laboratorio se reinicia)
+    Value: !GetAtt WorkerInstance.PublicIp
+  WorkerPrivateIp:
+    Value: !GetAtt WorkerInstance.PrivateIp
+  SwarmSecurityGroupId:
+    Value: !Ref SwarmSecurityGroup
