@@ -1,0 +1,17 @@
+# Solo pom.xml y src/ se usan en la imagen; todo lo demás queda fuera
+target/
+.mvn/
+mvnw
+mvnw.cmd
+*.iml
+.idea/
+.vscode/
+.settings/
+.classpath
+.project
+*.log
+*.md
+Dockerfile
+.dockerignore
+.env
+*.env
