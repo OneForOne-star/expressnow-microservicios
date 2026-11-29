@@ -1,0 +1,337 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  ExpressNow EP3 - Componentes serverless y de integracion: cola SQS FIFO + DLQ,
+  topicos SNS, funcion Lambda fn-notificaciones, alarmas CloudWatch y
+  Amazon API Gateway (REST) que protege el backend desplegado en Docker Swarm.
+  Usa el rol LabRole del AWS Academy Learner Lab.
+
+Parameters:
+  BackendHost:
+    Type: String
+    Description: IP elastica del manager Swarm (proxy nginx en el puerto 80)
+  OriginSecret:
+    Type: String
+    NoEcho: true
+    MinLength: 16
+    Description: Valor del header X-Origin-Verify que API Gateway agrega y nginx exige
+  ApiKeyValue:
+    Type: String
+    NoEcho: true
+    MinLength: 20
+    Description: API key que deben enviar los clientes en el header x-api-key
+  LambdaCodeBucket:
+    Type: String
+    Description: Bucket S3 con el jar de la funcion (lo crea el pipeline)
+  LambdaCodeKey:
+    Type: String
+    Description: Ruta del jar en el bucket (incluye el commit para forzar la actualizacion)
+  NotificationEmail:
+    Type: String
+    Default: ""
+    Description: Correo que recibe las notificaciones y alertas (hay que confirmar la suscripcion)
+  LabRoleName:
+    Type: String
+    Default: LabRole
+
+Conditions:
+  TieneEmail: !Not [!Equals [!Ref NotificationEmail, ""]]
+
+Resources:
+  # ==================================================================
+  # Mensajeria asincrona: SQS FIFO + Dead Letter Queue
+  # ==================================================================
+  EstadosDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: expressnow-estados-dlq.fifo
+      FifoQueue: true
+      MessageRetentionPeriod: 1209600 # 14 dias para analizar los mensajes fallidos
+      SqsManagedSseEnabled: true
+
+  EstadosQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: expressnow-estados.fifo
+      FifoQueue: true
+      # El productor envia MessageDeduplicationId = evento-{id}
+      ContentBasedDeduplication: false
+      # Throughput por grupo de mensajes (cada envio es un grupo)
+      DeduplicationScope: messageGroup
+      FifoThroughputLimit: perMessageGroupId
+      VisibilityTimeout: 180 # 6 veces el timeout de la Lambda
+      MessageRetentionPeriod: 345600 # 4 dias
+      ReceiveMessageWaitTimeSeconds: 20 # long polling
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt EstadosDlq.Arn
+        maxReceiveCount: 3
+
+  # ==================================================================
+  # Notificaciones: SNS (clientes) y alertas (operacion)
+  # ==================================================================
+  NotificacionesTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: expressnow-notificaciones
+      DisplayName: ExpressNow
+
+  NotificacionesEmail:
+    Type: AWS::SNS::Subscription
+    Condition: TieneEmail
+    Properties:
+      TopicArn: !Ref NotificacionesTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  AlertasTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: expressnow-alertas
+      DisplayName: ExpressNow Alertas
+
+  AlertasEmail:
+    Type: AWS::SNS::Subscription
+    Condition: TieneEmail
+    Properties:
+      TopicArn: !Ref AlertasTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  # ==================================================================
+  # Funcion serverless (FaaS)
+  # ==================================================================
+  NotificacionesLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: /aws/lambda/fn-notificaciones
+      RetentionInDays: 14
+
+  SwarmLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: /expressnow/swarm
+      RetentionInDays: 14
+
+  NotificacionesFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: NotificacionesLogGroup
+    Properties:
+      FunctionName: fn-notificaciones
+      Description: Consume EstadoEnvioActualizado (SQS), sincroniza ms-envios y notifica por SNS
+      Runtime: java21
+      Architectures: [x86_64]
+      Handler: cl.duoc.expressnow.notificaciones.NotificacionHandler::handleRequest
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/${LabRoleName}
+      MemorySize: 512
+      Timeout: 30
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Ref LambdaCodeKey
+      Environment:
+        Variables:
+          ENVIOS_API_URL: !Sub https://${Api}.execute-api.${AWS::Region}.amazonaws.com/prod
+          API_KEY: !Ref ApiKeyValue
+          SNS_TOPIC_ARN: !Ref NotificacionesTopic
+          # Arranque en frio mas rapido para funciones cortas
+          JAVA_TOOL_OPTIONS: -XX:+TieredCompilation -XX:TieredStopAtLevel=1
+      Tags:
+        - Key: Proyecto
+          Value: ExpressNow
+
+  # Trigger: la cola activa la funcion (consumidor)
+  EstadosEventSource:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt EstadosQueue.Arn
+      FunctionName: !Ref NotificacionesFunction
+      BatchSize: 5
+      Enabled: true
+      FunctionResponseTypes: [ReportBatchItemFailures]
+      ScalingConfig:
+        MaximumConcurrency: 2 # limite del Learner Lab: no agotar la concurrencia de la cuenta
+
+  # ==================================================================
+  # Monitoreo: alarmas CloudWatch
+  # ==================================================================
+  DlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: expressnow-dlq-con-mensajes
+      AlarmDescription: Hay eventos de estado que no se pudieron procesar despues de 3 intentos
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt EstadosDlq.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertasTopic]
+
+  LambdaErroresAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: expressnow-fn-notificaciones-errores
+      AlarmDescription: La funcion fn-notificaciones termino con error
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref NotificacionesFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertasTopic]
+
+  # ==================================================================
+  # Amazon API Gateway (REST): punto unico de entrada al backend
+  # ==================================================================
+  Api:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: expressnow-api
+      Description: Punto de entrada unico de ExpressNow. Exige API key y aplica limites de trafico.
+      ApiKeySourceType: HEADER
+      EndpointConfiguration:
+        Types: [REGIONAL]
+
+  # /{proxy+}: cualquier ruta se reenvia al proxy nginx del cluster Swarm
+  ProxyResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref Api
+      ParentId: !GetAtt Api.RootResourceId
+      PathPart: "{proxy+}"
+
+  ProxyMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref Api
+      ResourceId: !Ref ProxyResource
+      HttpMethod: ANY
+      AuthorizationType: NONE
+      ApiKeyRequired: true # sin x-api-key valida -> 403, la peticion no llega al backend
+      RequestParameters:
+        method.request.path.proxy: true
+      Integration:
+        Type: HTTP_PROXY
+        IntegrationHttpMethod: ANY
+        Uri: !Sub http://${BackendHost}/{proxy}
+        TimeoutInMillis: 29000
+        PassthroughBehavior: WHEN_NO_MATCH
+        RequestParameters:
+          integration.request.path.proxy: method.request.path.proxy
+          # Header secreto: nginx rechaza (403) todo lo que no venga desde API Gateway
+          integration.request.header.X-Origin-Verify: !Sub "'${OriginSecret}'"
+
+  # Respuestas de error del gateway en JSON y en espanol
+  ApiKeyInvalidaResponse:
+    Type: AWS::ApiGateway::GatewayResponse
+    Properties:
+      RestApiId: !Ref Api
+      ResponseType: INVALID_API_KEY
+      StatusCode: "403"
+      ResponseTemplates:
+        application/json: '{"status":403,"error":"Forbidden","mensaje":"API key invalida o ausente (header x-api-key)"}'
+
+  LimiteExcedidoResponse:
+    Type: AWS::ApiGateway::GatewayResponse
+    Properties:
+      RestApiId: !Ref Api
+      ResponseType: THROTTLED
+      StatusCode: "429"
+      ResponseTemplates:
+        application/json: '{"status":429,"error":"Too Many Requests","mensaje":"Limite de peticiones excedido, intenta nuevamente"}'
+
+  CuotaExcedidaResponse:
+    Type: AWS::ApiGateway::GatewayResponse
+    Properties:
+      RestApiId: !Ref Api
+      ResponseType: QUOTA_EXCEEDED
+      StatusCode: "429"
+      ResponseTemplates:
+        application/json: '{"status":429,"error":"Too Many Requests","mensaje":"Cuota diaria de la API key agotada"}'
+
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - ProxyMethod
+      - ApiKeyInvalidaResponse
+      - LimiteExcedidoResponse
+      - CuotaExcedidaResponse
+    Properties:
+      RestApiId: !Ref Api
+      Description: Despliegue inicial (el pipeline crea uno nuevo en cada ejecucion)
+
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !Ref Api
+      DeploymentId: !Ref ApiDeployment
+      StageName: prod
+      Description: Produccion
+      MethodSettings:
+        - ResourcePath: "/*"
+          HttpMethod: "*"
+          MetricsEnabled: true
+          ThrottlingRateLimit: 100
+          ThrottlingBurstLimit: 200
+
+  ApiKey:
+    Type: AWS::ApiGateway::ApiKey
+    Properties:
+      Name: expressnow-clientes
+      Description: API key de los clientes de ExpressNow (web, app de transportistas y Lambda)
+      Enabled: true
+      Value: !Ref ApiKeyValue
+
+  UsagePlan:
+    Type: AWS::ApiGateway::UsagePlan
+    DependsOn: ApiStage
+    Properties:
+      UsagePlanName: expressnow-plan-estandar
+      Description: Limites por API key (control de trafico)
+      ApiStages:
+        - ApiId: !Ref Api
+          Stage: prod
+      Throttle:
+        RateLimit: 50
+        BurstLimit: 100
+      Quota:
+        Limit: 20000
+        Period: DAY
+
+  UsagePlanKey:
+    Type: AWS::ApiGateway::UsagePlanKey
+    Properties:
+      KeyId: !Ref ApiKey
+      KeyType: API_KEY
+      UsagePlanId: !Ref UsagePlan
+
+Outputs:
+  ApiId:
+    Value: !Ref Api
+  ApiUrl:
+    Description: URL base publica (agregar /api/v1/... y el header x-api-key)
+    Value: !Sub https://${Api}.execute-api.${AWS::Region}.amazonaws.com/prod
+  QueueUrl:
+    Description: Cola que usa ms-seguimiento (SQS_QUEUE_URL)
+    Value: !Ref EstadosQueue
+  QueueArn:
+    Value: !GetAtt EstadosQueue.Arn
+  DlqUrl:
+    Value: !Ref EstadosDlq
+  NotificacionesTopicArn:
+    Value: !Ref NotificacionesTopic
+  FunctionName:
+    Value: !Ref NotificacionesFunction

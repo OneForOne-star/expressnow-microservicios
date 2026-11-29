@@ -1,0 +1,82 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  ExpressNow EP3 - Base de datos Amazon RDS for MySQL 8.4 (opcional).
+  El pipeline solo despliega este stack si NO existe la instancia expressnow-db
+  (por ejemplo, si se elimino al terminar la EP2). Configuracion permitida en Learner Lab.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  DbInstanceIdentifier:
+    Type: String
+    Default: expressnow-db
+  DbMasterPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+    Description: Contrasena del usuario maestro admin (secreto DB_ADMIN_PASSWORD de GitHub)
+  AdminCidr:
+    Type: String
+    Default: ""
+    Description: (Opcional) IP/32 del estudiante para conectarse con MySQL Workbench
+
+Conditions:
+  PermitirAdmin: !Not [!Equals [!Ref AdminCidr, ""]]
+
+Resources:
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ExpressNow - RDS MySQL (acceso solo desde los nodos Swarm y el administrador)
+      VpcId: !Ref VpcId
+      Tags:
+        - Key: Name
+          Value: expressnow-rds-sg
+
+  AdminIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: PermitirAdmin
+    Properties:
+      Description: MySQL Workbench del administrador
+      GroupId: !Ref DbSecurityGroup
+      CidrIp: !Ref AdminCidr
+      IpProtocol: tcp
+      FromPort: 3306
+      ToPort: 3306
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    Metadata:
+      cfn-lint:
+        config:
+          # La integracion RDS + Secrets Manager esta bloqueada en Learner Lab: la clave
+          # llega como parametro NoEcho desde un secreto cifrado de GitHub Actions.
+          ignore_checks: [W1011]
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Ref DbInstanceIdentifier
+      Engine: mysql
+      EngineVersion: "8.4"
+      DBInstanceClass: db.t3.micro
+      AllocatedStorage: "20"
+      StorageType: gp2
+      StorageEncrypted: true
+      MultiAZ: false
+      PubliclyAccessible: true
+      MasterUsername: admin
+      MasterUserPassword: !Ref DbMasterPassword
+      VPCSecurityGroups: [!Ref DbSecurityGroup]
+      BackupRetentionPeriod: 1
+      MonitoringInterval: 0
+      EnablePerformanceInsights: false
+      AutoMinorVersionUpgrade: true
+      Tags:
+        - Key: Proyecto
+          Value: ExpressNow
+
+Outputs:
+  DbEndpoint:
+    Value: !GetAtt Database.Endpoint.Address
+  DbSecurityGroupId:
+    Value: !Ref DbSecurityGroup
