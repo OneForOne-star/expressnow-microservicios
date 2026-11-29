@@ -1,0 +1,95 @@
+# =====================================================================
+# ExpressNow · proxy de borde (nginx) dentro de Docker Swarm
+# Plantilla: al iniciar, la imagen oficial de nginx reemplaza ${ORIGIN_SECRET}.
+#
+# - Solo acepta peticiones que traen el header X-Origin-Verify correcto,
+#   que agrega Amazon API Gateway. Así el backend no se puede usar
+#   saltándose el gateway (API key, límites de tráfico, métricas).
+# - Enruta por prefijo de ruta a cada microservicio usando el DNS de Swarm.
+# =====================================================================
+
+# DNS interno de Docker: resuelve los nombres de servicio a su IP virtual
+resolver 127.0.0.11 valid=10s ipv6=off;
+
+map $http_x_origin_verify $origen_valido {
+    default             0;
+    "${ORIGIN_SECRET}"  1;
+}
+
+log_format json_combined escape=json
+    '{"time":"$time_iso8601","ip":"$http_x_forwarded_for","metodo":"$request_method",'
+    '"uri":"$request_uri","status":$status,"upstream":"$upstream_addr",'
+    '"duracion":$request_time,"trace_id":"$http_x_amzn_trace_id"}';
+
+server {
+    listen 80 default_server;
+    server_tokens off;
+    access_log /dev/stdout json_combined;
+    client_max_body_size 1m;
+    default_type application/json;
+
+    proxy_http_version 1.1;
+    proxy_set_header Host              $host;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Origin-Verify   "";   # el secreto no viaja a los microservicios
+    proxy_connect_timeout 5s;
+    proxy_read_timeout    25s;
+
+    # Healthcheck del propio contenedor (Swarm)
+    location = /nginx-salud {
+        access_log off;
+        return 200 '{"status":"UP"}';
+    }
+
+    # ------------------------- API REST -------------------------
+    location /api/v1/usuarios {
+        if ($origen_valido = 0) { return 403 '{"status":403,"error":"Forbidden","mensaje":"Acceso directo no permitido: use el API Gateway"}'; }
+        set $destino ms-usuarios:8081;
+        proxy_pass http://$destino;
+    }
+
+    location /api/v1/envios {
+        if ($origen_valido = 0) { return 403 '{"status":403,"error":"Forbidden","mensaje":"Acceso directo no permitido: use el API Gateway"}'; }
+        set $destino ms-envios:8082;
+        proxy_pass http://$destino;
+    }
+
+    location ~ ^/api/v1/(transportistas|asignaciones) {
+        if ($origen_valido = 0) { return 403 '{"status":403,"error":"Forbidden","mensaje":"Acceso directo no permitido: use el API Gateway"}'; }
+        set $destino ms-transportistas:8083;
+        proxy_pass http://$destino;
+    }
+
+    location /api/v1/seguimientos {
+        if ($origen_valido = 0) { return 403 '{"status":403,"error":"Forbidden","mensaje":"Acceso directo no permitido: use el API Gateway"}'; }
+        set $destino ms-seguimiento:8084;
+        proxy_pass http://$destino;
+    }
+
+    # --------------- Salud de cada microservicio (monitoreo) ---------------
+    location = /salud/ms-usuarios {
+        if ($origen_valido = 0) { return 403 '{"status":403,"error":"Forbidden"}'; }
+        set $destino ms-usuarios:8081;
+        proxy_pass http://$destino/actuator/health;
+    }
+    location = /salud/ms-envios {
+        if ($origen_valido = 0) { return 403 '{"status":403,"error":"Forbidden"}'; }
+        set $destino ms-envios:8082;
+        proxy_pass http://$destino/actuator/health;
+    }
+    location = /salud/ms-transportistas {
+        if ($origen_valido = 0) { return 403 '{"status":403,"error":"Forbidden"}'; }
+        set $destino ms-transportistas:8083;
+        proxy_pass http://$destino/actuator/health;
+    }
+    location = /salud/ms-seguimiento {
+        if ($origen_valido = 0) { return 403 '{"status":403,"error":"Forbidden"}'; }
+        set $destino ms-seguimiento:8084;
+        proxy_pass http://$destino/actuator/health;
+    }
+
+    location / {
+        return 404 '{"status":404,"error":"Not Found","mensaje":"Ruta no existe en ExpressNow"}';
+    }
+}
