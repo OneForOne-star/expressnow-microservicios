@@ -1,0 +1,442 @@
+# =====================================================================
+# ExpressNow · Pipeline CI/CD (EP3 · IE4 / IE5 / IE6)
+#
+#  1. build-test   Compila, ejecuta las pruebas (JUnit) y empaqueta los 4
+#                  microservicios + la Lambda (Maven)
+#  2. calidad      Lint de Dockerfiles (hadolint), CloudFormation (cfn-lint),
+#                  scripts (shellcheck) y validación de compose/stack
+#  3. infra        Provisiona la nube con CloudFormation: ECR, S3, RDS, nodos
+#                  EC2 del Swarm, SQS FIFO + DLQ, SNS, Lambda y API Gateway
+#  4. imagenes     Construye las imágenes Docker y las publica en Amazon ECR
+#                  con el commit como tag (escaneo de vulnerabilidades)
+#  5. desplegar    Inicializa el clúster Swarm y despliega el stack por SSH
+#  6. pruebas-e2e  Prueba de extremo a extremo a través del API Gateway
+#
+# Ramas feature/develop y PR: solo 1, 2 y build de imágenes (sin publicar).
+# Push a main (con la variable DESPLIEGUE_AWS=true) o ejecución manual:
+# pipeline completo.
+#
+# Secrets (Settings → Secrets and variables → Actions):
+#   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN
+#       → Learner Lab: AWS Details → AWS CLI (se renuevan en cada sesión)
+#   EC2_SSH_KEY        → contenido de labsuser.pem (AWS Details → Download PEM)
+#   DB_ADMIN_PASSWORD  → clave del usuario admin de RDS
+#   API_KEY_VALUE      → API key de API Gateway (20+ caracteres)
+#   ORIGIN_SECRET      → secreto entre API Gateway y nginx (16+ caracteres, solo letras y números)
+# Variables:
+#   DESPLIEGUE_AWS=true, NOTIFICACION_EMAIL=<tu correo>
+# =====================================================================
+name: CI/CD ExpressNow
+
+on:
+  push:
+    branches: [main, develop, "feature/**"]
+    paths-ignore: ["**.md", "docs/**", "postman/**"]
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+    inputs:
+      desplegar:
+        description: Desplegar en AWS (requiere credenciales vigentes del Learner Lab)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cicd-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  AWS_REGION: us-east-1
+  STACK: expressnow
+  CFN_NODOS: expressnow-swarm-nodos
+  CFN_DATOS: expressnow-datos
+  CFN_SERVERLESS: expressnow-serverless
+  DB_INSTANCE_ID: expressnow-db
+  SERVICIOS: ms-usuarios ms-envios ms-transportistas ms-seguimiento
+
+jobs:
+  # ===================================================================
+  build-test:
+    name: 1 · Build y pruebas (Maven)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Compilar, probar y empaquetar (4 microservicios + Lambda)
+        run: ./mvnw -B -ntp verify
+
+      - name: Resumen de pruebas
+        if: always()
+        run: |
+          {
+            echo "### 🧪 Pruebas JUnit"
+            echo "| Módulo | Pruebas | Fallas | Errores | Omitidas |"
+            echo "| --- | ---: | ---: | ---: | ---: |"
+            for dir in */target/surefire-reports; do
+              [ -d "$dir" ] || continue
+              modulo="${dir%%/*}"
+              read -r t f e s < <(cat "$dir"/TEST-*.xml | grep -o '<testsuite [^>]*' | \
+                awk -F'"' '{for(i=1;i<NF;i++){if($i~/ tests=$/)t+=$(i+1);if($i~/ failures=$/)f+=$(i+1);if($i~/ errors=$/)e+=$(i+1);if($i~/ skipped=$/)s+=$(i+1)}} END{print t+0,f+0,e+0,s+0}')
+              echo "| $modulo | $t | $f | $e | $s |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Guardar reportes de pruebas
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: reportes-pruebas
+          path: "*/target/surefire-reports/"
+          retention-days: 14
+
+      - name: Guardar jar de la Lambda
+        uses: actions/upload-artifact@v6
+        with:
+          name: fn-notificaciones-jar
+          path: fn-notificaciones/target/fn-notificaciones.jar
+          retention-days: 7
+
+  # ===================================================================
+  calidad:
+    name: 2 · Calidad de Docker, IaC y scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Lint de Dockerfiles (hadolint)
+        uses: hadolint/hadolint-action@v3.5.0
+        with:
+          recursive: true
+          dockerfile: Dockerfile
+          failure-threshold: error
+
+      - name: Lint de CloudFormation (cfn-lint)
+        run: |
+          pipx install cfn-lint
+          cfn-lint infra/cloudformation/*.yml
+
+      - name: Lint de scripts (shellcheck)
+        run: shellcheck -S warning swarm/scripts/*.sh pruebas/*.sh
+
+      - name: Validar docker-compose.yml y docker-stack.yml
+        env:
+          REGISTRY: 000000000000.dkr.ecr.us-east-1.amazonaws.com
+          TAG: ${{ github.sha }}
+          DB_HOST: db.ejemplo
+          SQS_QUEUE_URL: https://sqs.us-east-1.amazonaws.com/000000000000/cola.fifo
+          ORIGIN_SECRET: validacion
+        run: |
+          docker compose config -q
+          (cd swarm && docker stack config -c docker-stack.yml > /dev/null)
+          echo "✔ compose y stack válidos" >> "$GITHUB_STEP_SUMMARY"
+
+  # ===================================================================
+  infra:
+    name: 3 · Infraestructura AWS (CloudFormation)
+    needs: [build-test, calidad]
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.desplegar) ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DESPLIEGUE_AWS == 'true')
+    runs-on: ubuntu-latest
+    outputs:
+      registry: ${{ steps.cuenta.outputs.registry }}
+      manager_ip: ${{ steps.nodos.outputs.manager_ip }}
+      manager_private_ip: ${{ steps.nodos.outputs.manager_private_ip }}
+      worker_ip: ${{ steps.nodos.outputs.worker_ip }}
+      db_host: ${{ steps.rds.outputs.db_host }}
+      queue_url: ${{ steps.serverless.outputs.queue_url }}
+      api_url: ${{ steps.serverless.outputs.api_url }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: fn-notificaciones-jar
+          path: artefactos
+
+      - name: Credenciales AWS (Learner Lab)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: false
+
+      - name: Verificar cuenta y VPC
+        id: cuenta
+        run: |
+          if ! CUENTA=$(aws sts get-caller-identity --query Account --output text); then
+            echo "::error::Credenciales inválidas o vencidas. Inicia el Learner Lab y actualiza AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY y AWS_SESSION_TOKEN."
+            exit 1
+          fi
+          VPC=$(aws ec2 describe-vpcs --filters Name=isDefault,Values=true --query 'Vpcs[0].VpcId' --output text)
+          echo "cuenta=$CUENTA" >> "$GITHUB_OUTPUT"
+          echo "vpc=$VPC" >> "$GITHUB_OUTPUT"
+          echo "registry=$CUENTA.dkr.ecr.$AWS_REGION.amazonaws.com" >> "$GITHUB_OUTPUT"
+
+      - name: Repositorios Amazon ECR (escaneo al publicar + retención)
+        run: |
+          for s in $SERVICIOS; do
+            repo="expressnow/$s"
+            if ! aws ecr describe-repositories --repository-names "$repo" >/dev/null 2>&1; then
+              aws ecr create-repository --repository-name "$repo" \
+                --image-scanning-configuration scanOnPush=true \
+                --encryption-configuration encryptionType=AES256 >/dev/null
+              echo "creado $repo"
+            fi
+            aws ecr put-lifecycle-policy --repository-name "$repo" --lifecycle-policy-text \
+              '{"rules":[{"rulePriority":1,"description":"Conservar las 15 imagenes mas recientes","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":15},"action":{"type":"expire"}}]}' >/dev/null
+          done
+
+      - name: Bucket S3 de artefactos + jar de la Lambda
+        id: s3
+        run: |
+          BUCKET="expressnow-artefactos-${{ steps.cuenta.outputs.cuenta }}"
+          if ! aws s3api head-bucket --bucket "$BUCKET" 2>/dev/null; then
+            aws s3api create-bucket --bucket "$BUCKET"
+            aws s3api put-public-access-block --bucket "$BUCKET" --public-access-block-configuration \
+              BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+          fi
+          KEY="fn-notificaciones/${GITHUB_SHA}.jar"
+          aws s3 cp artefactos/fn-notificaciones.jar "s3://$BUCKET/$KEY" --only-show-errors
+          echo "bucket=$BUCKET" >> "$GITHUB_OUTPUT"
+          echo "key=$KEY" >> "$GITHUB_OUTPUT"
+
+      - name: Base de datos Amazon RDS (reutiliza expressnow-db o la crea)
+        id: rds
+        run: |
+          if aws rds describe-db-instances --db-instance-identifier "$DB_INSTANCE_ID" >/dev/null 2>&1; then
+            ESTADO=$(aws rds describe-db-instances --db-instance-identifier "$DB_INSTANCE_ID" --query 'DBInstances[0].DBInstanceStatus' --output text)
+            echo "Instancia existente: $DB_INSTANCE_ID ($ESTADO)"
+            if [ "$ESTADO" = "stopped" ]; then
+              aws rds start-db-instance --db-instance-identifier "$DB_INSTANCE_ID" >/dev/null
+            fi
+            aws rds wait db-instance-available --db-instance-identifier "$DB_INSTANCE_ID"
+          else
+            echo "No existe $DB_INSTANCE_ID: se crea con CloudFormation (≈10 min)"
+            aws cloudformation deploy --stack-name "$CFN_DATOS" \
+              --template-file infra/cloudformation/02-datos-rds.yml \
+              --parameter-overrides VpcId=${{ steps.cuenta.outputs.vpc }} \
+                DbInstanceIdentifier="$DB_INSTANCE_ID" DbMasterPassword="${{ secrets.DB_ADMIN_PASSWORD }}" \
+              --no-fail-on-empty-changeset
+          fi
+          DB_HOST=$(aws rds describe-db-instances --db-instance-identifier "$DB_INSTANCE_ID" --query 'DBInstances[0].Endpoint.Address' --output text)
+          DB_SG=$(aws rds describe-db-instances --db-instance-identifier "$DB_INSTANCE_ID" --query 'DBInstances[0].VpcSecurityGroups[0].VpcSecurityGroupId' --output text)
+          echo "db_host=$DB_HOST" >> "$GITHUB_OUTPUT"
+          echo "db_sg=$DB_SG" >> "$GITHUB_OUTPUT"
+
+      - name: Nodos EC2 del clúster Docker Swarm
+        id: nodos
+        run: |
+          aws cloudformation deploy --stack-name "$CFN_NODOS" \
+            --template-file infra/cloudformation/01-swarm-nodos.yml \
+            --parameter-overrides VpcId=${{ steps.cuenta.outputs.vpc }} RdsSecurityGroupId=${{ steps.rds.outputs.db_sg }} \
+            --no-fail-on-empty-changeset
+          # Al terminar una sesión del Learner Lab las EC2 quedan detenidas: se encienden si hace falta
+          IDS=$(aws ec2 describe-instances \
+            --filters "Name=tag:aws:cloudformation:stack-name,Values=$CFN_NODOS" "Name=instance-state-name,Values=stopped,stopping" \
+            --query 'Reservations[].Instances[].InstanceId' --output text)
+          if [ -n "$IDS" ]; then
+            aws ec2 wait instance-stopped --instance-ids $IDS
+            aws ec2 start-instances --instance-ids $IDS >/dev/null
+          fi
+          # IPs leídas en vivo (la IP pública del worker cambia al reiniciar el laboratorio)
+          ip() { aws ec2 describe-instances \
+            --filters "Name=tag:aws:cloudformation:stack-name,Values=$CFN_NODOS" "Name=tag:SwarmRol,Values=$1" "Name=instance-state-name,Values=pending,running" \
+            --query "Reservations[0].Instances[0].$2" --output text; }
+          aws ec2 wait instance-running --filters "Name=tag:aws:cloudformation:stack-name,Values=$CFN_NODOS" "Name=instance-state-name,Values=pending,running"
+          {
+            echo "manager_ip=$(ip manager PublicIpAddress)"
+            echo "manager_private_ip=$(ip manager PrivateIpAddress)"
+            echo "worker_ip=$(ip worker PublicIpAddress)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Serverless + API Gateway (SQS FIFO, DLQ, SNS, Lambda, alarmas)
+        id: serverless
+        run: |
+          aws cloudformation deploy --stack-name "$CFN_SERVERLESS" \
+            --template-file infra/cloudformation/03-serverless.yml \
+            --parameter-overrides \
+              BackendHost=${{ steps.nodos.outputs.manager_ip }} \
+              OriginSecret="${{ secrets.ORIGIN_SECRET }}" \
+              ApiKeyValue="${{ secrets.API_KEY_VALUE }}" \
+              LambdaCodeBucket=${{ steps.s3.outputs.bucket }} \
+              LambdaCodeKey=${{ steps.s3.outputs.key }} \
+              NotificationEmail="${{ vars.NOTIFICACION_EMAIL }}" \
+            --no-fail-on-empty-changeset
+          salida() { aws cloudformation describe-stacks --stack-name "$CFN_SERVERLESS" --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text; }
+          API_ID=$(salida ApiId)
+          # Publica los cambios del API en el stage prod (trazabilidad: descripción = commit)
+          aws apigateway create-deployment --rest-api-id "$API_ID" --stage-name prod \
+            --description "commit ${GITHUB_SHA::7}" >/dev/null
+          {
+            echo "queue_url=$(salida QueueUrl)"
+            echo "api_url=$(salida ApiUrl)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Resumen de infraestructura
+        run: |
+          {
+            echo "### ☁️ Infraestructura AWS"
+            echo "| Recurso | Valor |"
+            echo "| --- | --- |"
+            echo "| API Gateway | ${{ steps.serverless.outputs.api_url }} |"
+            echo "| Cola SQS | ${{ steps.serverless.outputs.queue_url }} |"
+            echo "| RDS | ${{ steps.rds.outputs.db_host }} |"
+            echo "| Manager Swarm | ${{ steps.nodos.outputs.manager_ip }} |"
+            echo "| Worker Swarm | ${{ steps.nodos.outputs.worker_ip }} |"
+            echo "| Lambda | s3://${{ steps.s3.outputs.bucket }}/${{ steps.s3.outputs.key }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ===================================================================
+  imagenes:
+    name: 4 · Imagen ${{ matrix.servicio }}
+    needs: [build-test, calidad, infra]
+    if: >-
+      !cancelled() && needs.build-test.result == 'success' &&
+      needs.calidad.result == 'success' && needs.infra.result != 'failure'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        servicio: [ms-usuarios, ms-envios, ms-transportistas, ms-seguimiento]
+    env:
+      PUBLICAR: ${{ needs.infra.result == 'success' }}
+      REGISTRY: ${{ needs.infra.outputs.registry }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Credenciales AWS
+        if: env.PUBLICAR == 'true'
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: false
+
+      - name: Login en Amazon ECR
+        if: env.PUBLICAR == 'true'
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Tags de la imagen
+        id: tags
+        run: |
+          if [ "$PUBLICAR" = "true" ]; then
+            base="$REGISTRY/expressnow/${{ matrix.servicio }}"
+            echo "tags=$base:${GITHUB_SHA},$base:latest" >> "$GITHUB_OUTPUT"
+          else
+            echo "tags=expressnow/${{ matrix.servicio }}:ci" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Construir${{ needs.infra.result == 'success' && ' y publicar en ECR' || ' (sin publicar)' }}
+        uses: docker/build-push-action@v6
+        with:
+          context: ./${{ matrix.servicio }}
+          push: ${{ env.PUBLICAR == 'true' }}
+          load: ${{ env.PUBLICAR != 'true' }}
+          tags: ${{ steps.tags.outputs.tags }}
+          build-args: VCS_REF=${{ github.sha }}
+          provenance: false
+          cache-from: type=gha,scope=${{ matrix.servicio }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.servicio }}
+
+      - name: Tamaño de la imagen
+        if: env.PUBLICAR != 'true'
+        run: |
+          echo "### 🐳 ${{ matrix.servicio }}: $(docker image inspect expressnow/${{ matrix.servicio }}:ci --format '{{.Size}}' | awk '{printf "%.0f MB", $1/1024/1024}')" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Escaneo de vulnerabilidades (ECR)
+        if: env.PUBLICAR == 'true'
+        continue-on-error: true
+        run: |
+          repo="expressnow/${{ matrix.servicio }}"
+          aws ecr wait image-scan-complete --repository-name "$repo" --image-id imageTag="$GITHUB_SHA"
+          hallazgos=$(aws ecr describe-image-scan-findings --repository-name "$repo" --image-id imageTag="$GITHUB_SHA" \
+            --query 'imageScanFindings.findingSeverityCounts' --output json)
+          tam=$(aws ecr describe-images --repository-name "$repo" --image-ids imageTag="$GITHUB_SHA" \
+            --query 'imageDetails[0].imageSizeInBytes' --output text | awk '{printf "%.0f MB", $1/1024/1024}')
+          echo "### 🐳 ${{ matrix.servicio }}:${GITHUB_SHA::7} · $tam comprimida · vulnerabilidades: \`$hallazgos\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # ===================================================================
+  desplegar:
+    name: 5 · Despliegue en Docker Swarm
+    needs: [infra, imagenes]
+    runs-on: ubuntu-latest
+    environment:
+      name: produccion
+      url: ${{ needs.infra.outputs.api_url }}
+    env:
+      MANAGER_HOST: ${{ needs.infra.outputs.manager_ip }}
+      MANAGER_PRIVATE_IP: ${{ needs.infra.outputs.manager_private_ip }}
+      WORKER_HOSTS: ${{ needs.infra.outputs.worker_ip }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Llave SSH (labsuser.pem)
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/labsuser.pem
+          chmod 600 ~/.ssh/labsuser.pem
+
+      - name: Inicializar clúster (swarm init / join)
+        run: SSH_KEY="$HOME/.ssh/labsuser.pem" ./swarm/scripts/init-cluster.sh
+
+      - name: Copiar definición del stack al manager
+        run: |
+          tar czf - swarm database | ssh -i ~/.ssh/labsuser.pem -o StrictHostKeyChecking=accept-new \
+            "ec2-user@$MANAGER_HOST" 'mkdir -p ~/expressnow && tar xzf - -C ~/expressnow'
+
+      - name: Desplegar stack (rolling update)
+        run: |
+          umask 077
+          cat > "$RUNNER_TEMP/deploy.env" <<EOF
+          REGISTRY='${{ needs.infra.outputs.registry }}'
+          TAG='${{ github.sha }}'
+          DB_HOST='${{ needs.infra.outputs.db_host }}'
+          SQS_QUEUE_URL='${{ needs.infra.outputs.queue_url }}'
+          ORIGIN_SECRET='${{ secrets.ORIGIN_SECRET }}'
+          DB_ADMIN_PASSWORD='${{ secrets.DB_ADMIN_PASSWORD }}'
+          AWS_REGION='${{ env.AWS_REGION }}'
+          EOF
+          SSH="ssh -i $HOME/.ssh/labsuser.pem -o StrictHostKeyChecking=accept-new ec2-user@$MANAGER_HOST"
+          $SSH 'umask 077; cat > ~/expressnow/deploy.env' < "$RUNNER_TEMP/deploy.env"
+          rm -f "$RUNNER_TEMP/deploy.env"
+          $SSH 'bash ~/expressnow/swarm/scripts/desplegar.sh'
+
+      - name: Resumen del despliegue
+        run: |
+          {
+            echo "### 🚀 Stack desplegado (commit \`${GITHUB_SHA::7}\`)"
+            echo '```'
+            ssh -i ~/.ssh/labsuser.pem "ec2-user@$MANAGER_HOST" 'docker node ls; echo; docker stack services expressnow'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ===================================================================
+  pruebas-e2e:
+    name: 6 · Prueba de extremo a extremo
+    needs: [infra, desplegar]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Flujo completo vía API Gateway → Swarm → SQS → Lambda → ms-envios
+        env:
+          API_URL: ${{ needs.infra.outputs.api_url }}
+          API_KEY: ${{ secrets.API_KEY_VALUE }}
+          BACKEND_HOST: ${{ needs.infra.outputs.manager_ip }}
+        run: ./pruebas/e2e.sh | tee -a "$GITHUB_STEP_SUMMARY"

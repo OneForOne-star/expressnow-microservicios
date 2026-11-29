@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
   POM agregador de ExpressNow.
-  No define dependencias: solo agrupa los 4 microservicios para poder
+  No define dependencias: solo agrupa los 4 microservicios y la función Lambda para poder
   compilarlos, testearlos y empaquetarlos todos con un solo comando:
 
       mvn clean install
@@ -28,5 +28,7 @@
         <module>ms-envios</module>
         <module>ms-transportistas</module>
         <module>ms-seguimiento</module>
+        <!-- EP3: función serverless (AWS Lambda) -->
+        <module>fn-notificaciones</module>
     </modules>
 </project>

@@ -1,0 +1,19 @@
+{
+  "Records": [
+    {
+      "messageId": "1f6b0c2e-0000-4000-8000-000000000001",
+      "receiptHandle": "prueba",
+      "body": "{\"tipo\":\"EstadoEnvioActualizado\",\"eventoId\":1,\"seguimientoId\":1,\"envioId\":1,\"codigoSeguimiento\":\"EXN-ABCD2345\",\"estado\":\"EN_RUTA\",\"descripcion\":\"En camino a Concepción\",\"ubicacion\":\"Ruta 5 Sur, Talca\",\"latitud\":-35.4264,\"longitud\":-71.6554,\"fechaEvento\":\"2026-11-28T10:00:00\"}",
+      "attributes": {
+        "ApproximateReceiveCount": "1",
+        "MessageGroupId": "envio-1",
+        "MessageDeduplicationId": "evento-1",
+        "SentTimestamp": "1795900000000"
+      },
+      "messageAttributes": {},
+      "eventSource": "aws:sqs",
+      "eventSourceARN": "arn:aws:sqs:us-east-1:123456789012:expressnow-estados.fifo",
+      "awsRegion": "us-east-1"
+    }
+  ]
+}

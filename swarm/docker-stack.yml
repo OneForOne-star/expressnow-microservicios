@@ -1,0 +1,170 @@
+# =====================================================================
+# ExpressNow · Stack de Docker Swarm (EP3 · IE3 / IE7 / IE8)
+#
+# Despliegue (en el nodo manager; lo hace swarm/scripts/desplegar.sh):
+#   docker stack deploy --with-registry-auth -c docker-stack.yml expressnow
+#
+# Variables que se leen del entorno al desplegar:
+#   REGISTRY            <cuenta>.dkr.ecr.us-east-1.amazonaws.com
+#   TAG                 commit desplegado (trazabilidad imagen <-> código)
+#   DB_HOST             endpoint de Amazon RDS
+#   SQS_QUEUE_URL       cola FIFO donde ms-seguimiento publica eventos
+#   ORIGIN_SECRET       header secreto que agrega API Gateway (nginx lo exige)
+#   NGINX_CONF_VERSION  hash de la config de nginx (los configs de Swarm son inmutables)
+#
+# Flujo:  Internet ─► API Gateway ─► :80 edge (nginx, malla ingress) ─► red overlay ─► microservicios
+#         Los microservicios NO publican puertos: solo se alcanzan a través de "edge".
+# =====================================================================
+
+x-despliegue-ms: &despliegue-ms
+  replicas: 2                        # alta disponibilidad: 1 réplica por nodo
+  update_config:                     # actualización continua (rolling update) sin caída
+    parallelism: 1
+    delay: 10s
+    order: start-first               # primero levanta la nueva réplica, luego baja la antigua
+    failure_action: rollback         # si la nueva versión falla, vuelve sola a la anterior
+    monitor: 60s
+  rollback_config:
+    parallelism: 1
+    order: start-first
+  restart_policy:
+    condition: any
+    delay: 5s
+    window: 60s
+  resources:
+    limits:
+      cpus: "0.50"
+      memory: 512M
+    reservations:
+      cpus: "0.10"
+      memory: 256M
+
+x-logs-cloudwatch: &logs-cloudwatch
+  driver: awslogs                    # logs de todas las réplicas en CloudWatch Logs
+  options:
+    awslogs-region: ${AWS_REGION:-us-east-1}
+    awslogs-group: /expressnow/swarm
+    awslogs-create-group: "false"
+    tag: "{{.Name}}"
+
+x-env-db: &env-db
+  DB_HOST: ${DB_HOST:?Falta DB_HOST}
+  DB_PORT: "3306"
+  DB_SSL_MODE: REQUIRED              # conexión cifrada (TLS) a RDS
+  SHOW_SQL: "false"
+  # Las contraseñas llegan como Docker secrets (/run/secrets/DB_PASSWORD) y Spring
+  # las lee con configtree: nunca quedan en variables de entorno ni en la imagen.
+  SPRING_CONFIG_IMPORT: "optional:configtree:/run/secrets/"
+
+services:
+  # -------------------------------------------------------------------
+  # Proxy de borde: única puerta de entrada al clúster
+  # -------------------------------------------------------------------
+  edge:
+    image: nginx:1.27-alpine
+    ports:
+      - target: 80
+        published: 80
+        protocol: tcp
+        mode: ingress                # malla de enrutamiento: responde en cualquier nodo
+    environment:
+      ORIGIN_SECRET: ${ORIGIN_SECRET:?Falta ORIGIN_SECRET}
+      NGINX_ENVSUBST_FILTER: ORIGIN_SECRET
+    configs:
+      - source: nginx_template
+        target: /etc/nginx/templates/default.conf.template
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/nginx-salud"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+    deploy:
+      <<: *despliegue-ms
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 64M
+    logging: *logs-cloudwatch
+
+  # -------------------------------------------------------------------
+  # Microservicios (imágenes publicadas en Amazon ECR por el pipeline)
+  # -------------------------------------------------------------------
+  ms-usuarios:
+    image: ${REGISTRY:?Falta REGISTRY}/expressnow/ms-usuarios:${TAG:-latest}
+    environment:
+      <<: *env-db
+      DB_USER: ms_usuarios
+    secrets:
+      - source: db_pass_usuarios
+        target: DB_PASSWORD
+    networks: [backend]
+    deploy: *despliegue-ms
+    logging: *logs-cloudwatch
+
+  ms-transportistas:
+    image: ${REGISTRY}/expressnow/ms-transportistas:${TAG:-latest}
+    environment:
+      <<: *env-db
+      DB_USER: ms_transportistas
+    secrets:
+      - source: db_pass_transportistas
+        target: DB_PASSWORD
+    networks: [backend]
+    deploy: *despliegue-ms
+    logging: *logs-cloudwatch
+
+  ms-envios:
+    image: ${REGISTRY}/expressnow/ms-envios:${TAG:-latest}
+    environment:
+      <<: *env-db
+      DB_USER: ms_envios
+      # DNS interno de Swarm: el nombre del servicio apunta a su IP virtual (balanceo entre réplicas)
+      TRANSPORTISTAS_URL: http://ms-transportistas:8083
+    secrets:
+      - source: db_pass_envios
+        target: DB_PASSWORD
+    networks: [backend]
+    deploy: *despliegue-ms
+    logging: *logs-cloudwatch
+
+  ms-seguimiento:
+    image: ${REGISTRY}/expressnow/ms-seguimiento:${TAG:-latest}
+    environment:
+      <<: *env-db
+      DB_USER: ms_seguimiento
+      # Productor de la cola: publica EstadoEnvioActualizado en SQS FIFO.
+      # Credenciales: rol de la instancia EC2 (LabRole) vía IMDSv2.
+      SQS_ENABLED: "true"
+      SQS_QUEUE_URL: ${SQS_QUEUE_URL:?Falta SQS_QUEUE_URL}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+    secrets:
+      - source: db_pass_seguimiento
+        target: DB_PASSWORD
+    networks: [backend]
+    deploy: *despliegue-ms
+    logging: *logs-cloudwatch
+
+networks:
+  backend:
+    driver: overlay                  # red virtual que abarca todos los nodos del clúster
+
+configs:
+  nginx_template:
+    name: expressnow_nginx_${NGINX_CONF_VERSION:-v1}
+    file: ./nginx/default.conf.template
+
+secrets:
+  # Los crea swarm/scripts/desplegar.sh (docker secret create); viven cifrados en el Raft del manager
+  db_pass_usuarios:
+    external: true
+    name: expressnow_db_pass_usuarios
+  db_pass_transportistas:
+    external: true
+    name: expressnow_db_pass_transportistas
+  db_pass_envios:
+    external: true
+    name: expressnow_db_pass_envios
+  db_pass_seguimiento:
+    external: true
+    name: expressnow_db_pass_seguimiento

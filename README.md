@@ -10,6 +10,39 @@ desarrollados en **Java 21 + Spring Boot 3.5**, con persistencia en **MySQL (Ama
 
 ---
 
+## EP3 · Integración y despliegue cloud native
+
+Sobre los microservicios de la EP2, esta versión agrega **contenedores Docker**, un clúster **Docker Swarm** en EC2,
+un **pipeline CI/CD** en GitHub Actions que provisiona la nube con **CloudFormation**, una cola **Amazon SQS FIFO**,
+una función serverless **AWS Lambda** y **Amazon API Gateway** delante del backend.
+
+| Indicador | Evidencia en el repositorio |
+| --- | --- |
+| IE1 · Dockerfile optimizado | `ms-*/Dockerfile`: multi-stage, JRE 21 Alpine, capas de Spring Boot, usuario no-root, HEALTHCHECK; `.dockerignore` |
+| IE2 · Contenedores en local | `docker-compose.yml`: `docker compose up -d --build` (MySQL + 4 microservicios) |
+| IE3 / IE7 · Docker Swarm | [`swarm/`](swarm/README.md): `docker-stack.yml`, scripts para iniciar el clúster y agregar nodos manager/worker |
+| IE4 / IE6 · Pipeline CI/CD | [`.github/workflows/ci-cd.yml`](.github/workflows/ci-cd.yml): build → test → calidad → infra → imágenes ECR → deploy → E2E |
+| IE5 · Provisión de servicios cloud | [`infra/cloudformation/`](infra/cloudformation): EC2, RDS, SQS + DLQ, SNS, Lambda, API Gateway, alarmas |
+| IE8 · Escalabilidad | `swarm/scripts/escalar.sh`, `escenarios.sh` (noche/normal/alta/peak), `carga.sh` |
+| IE9 · Decisiones técnicas | [`swarm/README.md#decisiones-técnicas-ie9`](swarm/README.md#decisiones-técnicas-ie9) |
+| IE10 / IE13 · Función serverless | [`fn-notificaciones/`](fn-notificaciones/README.md): Lambda Java 21 que sincroniza ms-envios y notifica por SNS |
+| IE11 / IE14 · Cola productor-consumidor | Productor: `ms-seguimiento/.../mensajeria/`; cola `expressnow-estados.fifo`; consumidor: la Lambda |
+| IE12 · API Gateway | `03-serverless.yml`: API key, plan de uso, throttling. `swarm/nginx`: solo acepta tráfico del gateway |
+| IE15 · Prueba E2E | `pruebas/e2e.sh` (pipeline) y `pruebas/e2e.ps1` (Windows); Postman con `ExpressNow-AWS.postman_environment.json` |
+
+**Guía paso a paso para el Learner Lab:** [`docs/EP3_GUIA_AWS.md`](docs/EP3_GUIA_AWS.md)
+
+### Ejecutar todo en local con Docker
+
+```powershell
+docker compose up -d --build      # construye las 4 imágenes y levanta MySQL + microservicios
+docker compose ps                 # estado y healthchecks
+# Endpoints: http://localhost:8081/api/v1/usuarios ... :8084/api/v1/seguimientos
+docker compose down               # detener (agrega -v para borrar los datos)
+```
+
+---
+
 ## Contenido
 
 1. [Microservicios](#microservicios)
@@ -49,21 +82,36 @@ Decisiones de diseño aplicadas en el código:
 
 ```
 expressnow-microservicios/
-├── pom.xml                         # POM agregador: compila los 4 servicios con un solo comando
+├── pom.xml                         # POM agregador: 4 microservicios + Lambda con un solo comando
 ├── mvnw / mvnw.cmd                 # Maven Wrapper (no requiere tener Maven instalado)
-├── docker-compose.yml              # MySQL local (alternativa a RDS)
+├── docker-compose.yml              # EP3: MySQL + 4 microservicios en contenedores (local)
 ├── .env.example                    # Variables de entorno para conectarse a Amazon RDS
+├── .github/workflows/
+│   ├── ci-cd.yml                   # EP3: pipeline build → test → infra → ECR → Swarm → E2E
+│   └── limpieza-aws.yml            # EP3: elimina los recursos de AWS
+├── infra/cloudformation/           # EP3: infraestructura como código
+│   ├── 01-swarm-nodos.yml          #   EC2 manager + worker, security groups, Elastic IP
+│   ├── 02-datos-rds.yml            #   RDS MySQL (si no existe)
+│   └── 03-serverless.yml           #   SQS FIFO + DLQ, SNS, Lambda, alarmas, API Gateway
+├── swarm/                          # EP3: Docker Swarm
+│   ├── docker-stack.yml
+│   ├── nginx/default.conf.template #   proxy de borde (solo tráfico desde API Gateway)
+│   └── scripts/                    #   init-cluster, agregar-nodo, desplegar, escalar, escenarios, carga
+├── fn-notificaciones/              # EP3: función AWS Lambda (Java 21), consumidora de la cola
+├── pruebas/                        # EP3: e2e.sh (pipeline) y e2e.ps1 (Windows)
 ├── database/
 │   ├── 01_esquemas_y_usuarios.sql  # Crea los 4 esquemas y sus usuarios
 │   └── 02_consultas_verificacion.sql
 ├── postman/
-│   └── ExpressNow.postman_collection.json
-├── docs/                           # Diagrama de arquitectura (EP1)
+│   ├── ExpressNow.postman_collection.json
+│   └── ExpressNow-AWS.postman_environment.json   # EP3: URLs del API Gateway + apiKey
+├── docs/                           # Diagrama de arquitectura (EP1) y guía AWS (EP3)
 ├── ms-usuarios/
 ├── ms-envios/
 ├── ms-transportistas/
 └── ms-seguimiento/
     ├── pom.xml
+    ├── Dockerfile                  # EP3: imagen multi-stage (igual en los 4 servicios)
     └── src/
         ├── main/java/cl/duoc/expressnow/seguimiento/
         │   ├── controller/   # Endpoints REST
@@ -72,7 +120,8 @@ expressnow-microservicios/
         │   ├── model/        # Entidades JPA y enums
         │   ├── dto/          # Objetos de entrada/salida con validaciones
         │   ├── exception/    # Excepciones y @RestControllerAdvice
-        │   └── config/       # Configuración (OpenAPI)
+        │   ├── mensajeria/   # EP3: productor SQS (EstadoEnvioActualizado)
+        │   └── config/       # Configuración (OpenAPI, mensajería)
         ├── main/resources/application.properties
         └── test/             # Pruebas de integración con H2
 ```

@@ -7,11 +7,13 @@ import cl.duoc.expressnow.seguimiento.dto.SeguimientoRequest;
 import cl.duoc.expressnow.seguimiento.dto.SeguimientoResponse;
 import cl.duoc.expressnow.seguimiento.exception.RecursoNoEncontradoException;
 import cl.duoc.expressnow.seguimiento.exception.ReglaNegocioException;
+import cl.duoc.expressnow.seguimiento.mensajeria.EstadoEnvioActualizado;
 import cl.duoc.expressnow.seguimiento.model.EstadoSeguimiento;
 import cl.duoc.expressnow.seguimiento.model.EventoSeguimiento;
 import cl.duoc.expressnow.seguimiento.model.Seguimiento;
 import cl.duoc.expressnow.seguimiento.repository.EventoSeguimientoRepository;
 import cl.duoc.expressnow.seguimiento.repository.SeguimientoRepository;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -23,11 +25,14 @@ public class SeguimientoServiceImpl implements SeguimientoService {
 
     private final SeguimientoRepository seguimientoRepository;
     private final EventoSeguimientoRepository eventoRepository;
+    private final ApplicationEventPublisher eventos;
 
     public SeguimientoServiceImpl(SeguimientoRepository seguimientoRepository,
-                                  EventoSeguimientoRepository eventoRepository) {
+                                  EventoSeguimientoRepository eventoRepository,
+                                  ApplicationEventPublisher eventos) {
         this.seguimientoRepository = seguimientoRepository;
         this.eventoRepository = eventoRepository;
+        this.eventos = eventos;
     }
 
     @Override
@@ -99,8 +104,10 @@ public class SeguimientoServiceImpl implements SeguimientoService {
         evento.setLatitud(request.latitud());
         evento.setLongitud(request.longitud());
         s.registrarEvento(evento);
-        // En AWS, aquí se publica el evento EstadoEnvioActualizado en SNS (ver diagrama de arquitectura)
-        seguimientoRepository.flush();
+        seguimientoRepository.flush(); // asigna id y fecha al evento antes de publicarlo
+        // EP3: el evento se publica en la cola SQS cuando la transacción hace commit
+        // (ver mensajeria.EventoEstadoListener). ms-seguimiento es el PRODUCTOR.
+        eventos.publishEvent(EstadoEnvioActualizado.desde(s, evento));
         return SeguimientoResponse.desde(s);
     }
 
