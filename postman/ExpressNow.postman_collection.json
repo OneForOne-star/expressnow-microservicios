@@ -2,7 +2,7 @@
   "info": {
     "_postman_id": "87f017a9-3c00-4ec8-9b46-bd1499c06316",
     "name": "ExpressNow - Microservicios",
-    "description": "Pruebas de los 4 microservicios de ExpressNow. Ejecutar las carpetas en orden (o la colección completa con el Runner): cada request guarda en variables los ids que usan los siguientes. Incluye casos exitosos y de error (400, 401, 404, 409).",
+    "description": "Pruebas de los 4 microservicios de ExpressNow. Ejecutar las carpetas en orden (o la colección completa con el Runner): cada request guarda en variables los ids que usan los siguientes. Incluye casos exitosos y de error (400, 401, 404, 409).\n\nEP3: todas las peticiones envían el header x-api-key con la variable {{apiKey}}. En local queda vacía y los microservicios la ignoran. Para probar en AWS selecciona el environment 'ExpressNow - AWS API Gateway' (las 4 URLs apuntan al API Gateway).",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "item": [
@@ -1576,6 +1576,30 @@
     {
       "key": "seguimientoUrl",
       "value": "http://localhost:8084"
+    },
+    {
+      "key": "apiKey",
+      "value": ""
     }
-  ]
+  ],
+  "auth": {
+    "type": "apikey",
+    "apikey": [
+      {
+        "key": "key",
+        "value": "x-api-key",
+        "type": "string"
+      },
+      {
+        "key": "value",
+        "value": "{{apiKey}}",
+        "type": "string"
+      },
+      {
+        "key": "in",
+        "value": "header",
+        "type": "string"
+      }
+    ]
+  }
 }
