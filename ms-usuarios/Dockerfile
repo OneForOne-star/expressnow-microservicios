@@ -59,7 +59,7 @@ EXPOSE 8081
 
 # Liveness: el contenedor está vivo aunque la BD tenga una caída momentánea
 HEALTHCHECK --interval=15s --timeout=5s --start-period=90s --retries=4 \
-  CMD wget -qO- "http://127.0.0.1:${SERVER_PORT}/actuator/health/liveness" | grep -q '"UP"' || exit 1
+  CMD ["sh", "-c", "wget -qO- http://127.0.0.1:${SERVER_PORT}/actuator/health/liveness | grep -q UP"]
 
 # exec: Java queda como PID 1 y recibe SIGTERM (apagado ordenado en Swarm)
 ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS org.springframework.boot.loader.launch.JarLauncher"]
