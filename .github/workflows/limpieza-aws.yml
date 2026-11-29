@@ -1,0 +1,65 @@
+# =====================================================================
+# ExpressNow · Eliminar la infraestructura de AWS (ahorro de presupuesto)
+# Se ejecuta solo a mano: Actions → "Limpieza AWS" → Run workflow
+# y escribiendo ELIMINAR para confirmar.
+# =====================================================================
+name: Limpieza AWS
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmar:
+        description: Escribe ELIMINAR para borrar los recursos de ExpressNow
+        required: true
+      incluir_rds:
+        description: Eliminar también la base de datos RDS expressnow-db (sin snapshot)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+
+jobs:
+  limpiar:
+    name: Eliminar stacks y recursos
+    if: inputs.confirmar == 'ELIMINAR'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Stack serverless (API Gateway, Lambda, SQS, SNS)
+        run: |
+          aws cloudformation delete-stack --stack-name expressnow-serverless
+          aws cloudformation wait stack-delete-complete --stack-name expressnow-serverless
+
+      - name: Stack de nodos EC2 (Swarm)
+        run: |
+          aws cloudformation delete-stack --stack-name expressnow-swarm-nodos
+          aws cloudformation wait stack-delete-complete --stack-name expressnow-swarm-nodos
+
+      - name: Repositorios ECR y bucket de artefactos
+        run: |
+          for s in ms-usuarios ms-envios ms-transportistas ms-seguimiento; do
+            aws ecr delete-repository --repository-name "expressnow/$s" --force >/dev/null 2>&1 && echo "eliminado expressnow/$s" || true
+          done
+          CUENTA=$(aws sts get-caller-identity --query Account --output text)
+          aws s3 rb "s3://expressnow-artefactos-$CUENTA" --force || true
+
+      - name: Base de datos RDS
+        if: inputs.incluir_rds
+        run: |
+          if aws cloudformation describe-stacks --stack-name expressnow-datos >/dev/null 2>&1; then
+            aws cloudformation delete-stack --stack-name expressnow-datos
+            aws cloudformation wait stack-delete-complete --stack-name expressnow-datos
+          elif aws rds describe-db-instances --db-instance-identifier expressnow-db >/dev/null 2>&1; then
+            aws rds delete-db-instance --db-instance-identifier expressnow-db --skip-final-snapshot --delete-automated-backups
+            aws rds wait db-instance-deleted --db-instance-identifier expressnow-db
+          fi
