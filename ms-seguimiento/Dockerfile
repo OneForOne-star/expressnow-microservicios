@@ -20,10 +20,11 @@ RUN --mount=type=cache,target=/root/.m2 mvn -B -q dependency:go-offline
 
 # 2) Código fuente y empaquetado. Las pruebas se ejecutan en la etapa
 #    "build-test" del pipeline CI/CD, por eso aquí se omiten.
+#    Luego se separa el .jar en capas; mkdir garantiza que existan las 4
+#    aunque alguna quede vacía (ej. snapshot-dependencies).
 COPY src ./src
 RUN --mount=type=cache,target=/root/.m2 mvn -B -q package -DskipTests \
  && java -Djarmode=tools -jar target/ms-seguimiento.jar extract --layers --launcher --destination extracted \
- # Garantiza que existan las 4 capas aunque alguna quede vacía (ej. snapshot-dependencies)
  && mkdir -p extracted/dependencies extracted/spring-boot-loader extracted/snapshot-dependencies extracted/application
 
 # ---------- Etapa 2: ejecución ----------
