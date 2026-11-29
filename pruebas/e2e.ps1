@@ -96,7 +96,15 @@ if ($envio.estado -ne "ASIGNADO") { Falla "El envío quedó $($envio.estado)" }
 Ok "Envío $($envio.id) - $($envio.codigoSeguimiento) - $($envio.estado) - costo `$$($envio.costo)"
 
 Titulo "5. ms-seguimiento: abrir seguimiento"
-$r = Llamar POST "/api/v1/seguimientos" @{ envioId = $envio.id; codigoSeguimiento = $envio.codigoSeguimiento; ubicacion = "Providencia" }
+$segBody = @{ envioId = $envio.id; codigoSeguimiento = $envio.codigoSeguimiento; ubicacion = "Providencia" }
+$r = Llamar POST "/api/v1/seguimientos" $segBody
+if ($r.Codigo -eq 409) {
+    # Database per Service: puede quedar un seguimiento huérfano de pruebas anteriores con el mismo envioId
+    $huerfano = (Llamar GET "/api/v1/seguimientos/envio/$($envio.id)").Cuerpo.id
+    Llamar DELETE "/api/v1/seguimientos/$huerfano" | Out-Null
+    Write-Host "  (se eliminó un seguimiento huérfano de pruebas anteriores: $huerfano)"
+    $r = Llamar POST "/api/v1/seguimientos" $segBody
+}
 Esperar $r 201 "POST /seguimientos"
 $segId = $r.Cuerpo.id
 

@@ -439,4 +439,6 @@ jobs:
           API_URL: ${{ needs.infra.outputs.api_url }}
           API_KEY: ${{ secrets.API_KEY_VALUE }}
           BACKEND_HOST: ${{ needs.infra.outputs.manager_ip }}
-        run: ./pruebas/e2e.sh | tee -a "$GITHUB_STEP_SUMMARY"
+        run: |
+          set -o pipefail   # si la prueba falla, el job falla (aunque la salida pase por tee)
+          ./pruebas/e2e.sh | tee -a "$GITHUB_STEP_SUMMARY"
