@@ -74,7 +74,16 @@ fi
 ok "Envío $ENVIO_ID · $CODIGO_SEG · $ESTADO · costo \$$(jq -r .costo <<<"$CUERPO")"
 
 titulo "5. ms-seguimiento: abrir seguimiento"
-llamar POST /api/v1/seguimientos "{\"envioId\":$ENVIO_ID,\"codigoSeguimiento\":\"$CODIGO_SEG\",\"ubicacion\":\"Providencia\"}"
+SEG_BODY="{\"envioId\":$ENVIO_ID,\"codigoSeguimiento\":\"$CODIGO_SEG\",\"ubicacion\":\"Providencia\"}"
+llamar POST /api/v1/seguimientos "$SEG_BODY"
+if [[ "$CODIGO" == "409" ]]; then
+  # Database per Service: puede quedar un seguimiento huérfano de pruebas anteriores con el mismo envioId
+  llamar GET "/api/v1/seguimientos/envio/$ENVIO_ID"
+  HUERFANO=$(jq -r .id <<<"$CUERPO")
+  llamar DELETE "/api/v1/seguimientos/$HUERFANO"
+  echo "  ℹ️  Se eliminó un seguimiento huérfano ($HUERFANO) de pruebas anteriores para el envío $ENVIO_ID"
+  llamar POST /api/v1/seguimientos "$SEG_BODY"
+fi
 esperar_codigo 201 "POST /seguimientos"
 SEG_ID=$(jq -r .id <<<"$CUERPO")
 
