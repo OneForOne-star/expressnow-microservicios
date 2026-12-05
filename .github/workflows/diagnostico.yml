@@ -1,0 +1,61 @@
+# =====================================================================
+# ExpressNow · Diagnóstico (solo lectura) de la cola, la Lambda y el clúster
+# Actions → "Diagnóstico AWS" → Run workflow
+# =====================================================================
+name: Diagnóstico AWS
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutos:
+        description: Minutos hacia atrás para revisar logs
+        default: "60"
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+
+jobs:
+  diagnostico:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Cola SQS y DLQ
+        run: |
+          for q in expressnow-estados.fifo expressnow-estados-dlq.fifo; do
+            url=$(aws sqs get-queue-url --queue-name "$q" --query QueueUrl --output text)
+            echo "== $q"
+            aws sqs get-queue-attributes --queue-url "$url" --attribute-names \
+              ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible --output table
+          done
+
+      - name: Trigger SQS → Lambda
+        run: |
+          aws lambda list-event-source-mappings --function-name fn-notificaciones \
+            --query 'EventSourceMappings[].{Estado:State,Resultado:LastProcessingResult,Motivo:StateTransitionReason}' --output table
+          aws lambda get-function-configuration --function-name fn-notificaciones \
+            --query '{Estado:State,Ultima:LastUpdateStatus,Runtime:Runtime}' --output table
+
+      - name: Logs de la Lambda
+        run: |
+          desde=$(( ($(date +%s) - ${{ inputs.minutos }} * 60) * 1000 ))
+          aws logs filter-log-events --log-group-name /aws/lambda/fn-notificaciones \
+            --start-time "$desde" --query 'events[].message' --output text | tail -n 60 || true
+
+      - name: Logs de ms-seguimiento (productor)
+        env:
+          SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh && printf '%s\n' "$SSH_KEY" > ~/.ssh/k.pem && chmod 600 ~/.ssh/k.pem
+          HOST=$(aws ec2 describe-instances --filters "Name=tag:SwarmRol,Values=manager" "Name=instance-state-name,Values=running" \
+            --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
+          ssh -i ~/.ssh/k.pem -o StrictHostKeyChecking=accept-new "ec2-user@$HOST" \
+            "docker service logs --since ${{ inputs.minutos }}m expressnow_ms-seguimiento 2>&1 | grep -iE 'sqs|mensajeria|error|exception|credential' | tail -n 40; echo; docker service ls"
