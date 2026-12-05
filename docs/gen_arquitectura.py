@@ -103,10 +103,10 @@ box("note", 600, 528, 715, 82,
 box("rds", 600, 660, 715, 180,
     "Amazon RDS for MySQL 8.4|db.t3.micro · cifrada · TLS obligatorio · Database per Service (un esquema y un usuario por microservicio)", "db",
     valign="top")
-box("s1", 615, 745, 160, 70, "usuarios_db|usuario\ndireccion", "schema")
-box("s2", 790, 745, 160, 70, "envios_db|envio · paquete\nhistorial_estado", "schema")
-box("s3", 965, 745, 160, 70, "transportistas_db|transportista\nvehiculo · asignacion", "schema")
-box("s4", 1140, 745, 160, 70, "seguimiento_db|seguimiento\nevento_seguimiento", "schema")
+box("s1", 615, 745, 160, 70, "usuarios_db|usuarios\ndirecciones", "schema")
+box("s2", 790, 745, 160, 70, "envios_db|envios · paquetes\nhistorial_estados", "schema")
+box("s3", 965, 745, 160, 70, "transportistas_db|transportistas · vehiculos\nasignaciones", "schema")
+box("s4", 1140, 745, 160, 70, "seguimiento_db|seguimientos\neventos_seguimiento", "schema")
 
 box("srv", 1380, 130, 585, 515, "Mensajería asíncrona y serverless (FaaS)", "group")
 box("sqs", 1400, 270, 240, 100, "Amazon SQS FIFO|expressnow-estados.fifo\nMessageGroupId = envío (orden)\ndeduplicación por evento · cifrada", "sqs")
