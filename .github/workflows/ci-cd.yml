@@ -276,6 +276,12 @@ jobs:
             --no-fail-on-empty-changeset
           salida() { aws cloudformation describe-stacks --stack-name "$CFN_SERVERLESS" --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text; }
           API_ID=$(salida ApiId)
+          # El trigger SQS → Lambda debe quedar activo aunque se haya desactivado a mano en la consola
+          for uuid in $(aws lambda list-event-source-mappings --function-name fn-notificaciones \
+                          --query 'EventSourceMappings[?State!=`Enabled`].UUID' --output text); do
+            aws lambda update-event-source-mapping --uuid "$uuid" --enabled >/dev/null
+            echo "Trigger SQS → Lambda reactivado ($uuid)"
+          done
           # Publica los cambios del API en el stage prod (trazabilidad: descripción = commit)
           aws apigateway create-deployment --rest-api-id "$API_ID" --stage-name prod \
             --description "commit ${GITHUB_SHA::7}" >/dev/null
