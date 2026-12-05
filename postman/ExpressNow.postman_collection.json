@@ -700,6 +700,8 @@
                   "const b = pm.response.json();",
                   "pm.collectionVariables.set(\"envioId\", b.id);",
                   "pm.collectionVariables.set(\"codigoSeguimiento\", b.codigoSeguimiento);",
+                  "// Transportista realmente asignado (puede ser otro disponible de la misma comuna)",
+                  "pm.collectionVariables.set(\"transportistaAsignadoId\", b.transportistaId);",
                   "pm.test(\"Asignado a un transportista (requiere ms-transportistas arriba)\", () => { pm.expect(b.estado).to.eql(\"ASIGNADO\"); pm.expect(b.transportistaId).to.be.a(\"number\"); });",
                   "pm.test(\"Costo: 2990 + 990 x 4 kg\", () => pm.expect(b.costo).to.eql(6950));"
                 ]
@@ -1429,7 +1431,7 @@
           "request": {
             "method": "GET",
             "header": [],
-            "url": "{{transportistasUrl}}/api/v1/asignaciones?transportistaId={{transportistaId}}"
+            "url": "{{transportistasUrl}}/api/v1/asignaciones?transportistaId={{transportistaAsignadoId}}"
           },
           "event": [
             {
@@ -1448,7 +1450,7 @@
           "request": {
             "method": "DELETE",
             "header": [],
-            "url": "{{transportistasUrl}}/api/v1/transportistas/{{transportistaId}}"
+            "url": "{{transportistasUrl}}/api/v1/transportistas/{{transportistaAsignadoId}}"
           },
           "event": [
             {
@@ -1579,6 +1581,10 @@
     },
     {
       "key": "apiKey",
+      "value": ""
+    },
+    {
+      "key": "transportistaAsignadoId",
       "value": ""
     }
   ],
