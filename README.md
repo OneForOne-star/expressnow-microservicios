@@ -30,6 +30,10 @@ una función serverless **AWS Lambda** y **Amazon API Gateway** delante del back
 | IE12 · API Gateway | `03-serverless.yml`: API key, plan de uso, throttling. `swarm/nginx`: solo acepta tráfico del gateway |
 | IE15 · Prueba E2E | `pruebas/e2e.sh` (pipeline) y `pruebas/e2e.ps1` (Windows); Postman con `ExpressNow-AWS.postman_environment.json` |
 
+**Diagrama de arquitectura del sistema desplegado (EFT):** [`docs/ExpressNow_Arquitectura_EFT.png`](docs/ExpressNow_Arquitectura_EFT.png) (editable: `docs/ExpressNow_Arquitectura_EFT.drawio`, se abre en draw.io o Lucidchart)
+
+![Arquitectura ExpressNow](docs/ExpressNow_Arquitectura_EFT.png)
+
 **Guía paso a paso para el Learner Lab:** [`docs/EP3_GUIA_AWS.md`](docs/EP3_GUIA_AWS.md)
 
 ### Ejecutar todo en local con Docker
