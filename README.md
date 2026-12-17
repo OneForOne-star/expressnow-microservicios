@@ -4,6 +4,20 @@ Plataforma de gestión de entregas de paquetes a nivel nacional para clientes, t
 Este repositorio contiene los **4 microservicios de dominio** definidos en el diseño de arquitectura,
 desarrollados en **Java 21 + Spring Boot 3.5**, con persistencia en **MySQL (Amazon RDS)**.
 
+![Java](https://img.shields.io/badge/Java_21-ED8B00?logo=openjdk&logoColor=white)
+![Spring Boot](https://img.shields.io/badge/Spring_Boot_3.5-6DB33F?logo=springboot&logoColor=white)
+![MySQL](https://img.shields.io/badge/MySQL-4479A1?logo=mysql&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker_Swarm-2496ED?logo=docker&logoColor=white)
+![AWS](https://img.shields.io/badge/AWS-EC2_·_RDS_·_SQS_·_Lambda_·_API_Gateway-232F3E?logo=amazonwebservices&logoColor=white)
+![GitHub Actions](https://img.shields.io/badge/CI%2FCD-GitHub_Actions-2088FF?logo=githubactions&logoColor=white)
+
+### En resumen
+
+- **4 microservicios Spring Boot** con arquitectura en capas, *database per service*, validación, manejo de errores uniforme y documentación OpenAPI.
+- **Resiliencia:** Circuit Breaker con Resilience4j entre `ms-envios` y `ms-transportistas`; si un servicio cae, el envío se crea igual y queda pendiente de asignación.
+- **Cloud native en AWS:** contenedores Docker multi-stage, clúster Docker Swarm en EC2, infraestructura como código con CloudFormation, cola SQS FIFO, función Lambda y API Gateway con API key y throttling.
+- **CI/CD completo** en GitHub Actions: build, tests, calidad, provisión de infraestructura, imágenes en ECR, despliegue y prueba de punta a punta.
+
 ![Arquitectura ExpressNow](docs/ExpressNow_Arquitectura.png)
 
 > El diagrama editable está en [`docs/ExpressNow_Arquitectura.drawio`](docs/ExpressNow_Arquitectura.drawio).
