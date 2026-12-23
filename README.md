@@ -18,6 +18,8 @@ desarrollados en **Java 21 + Spring Boot 3.5**, con persistencia en **MySQL (Ama
 - **Cloud native en AWS:** contenedores Docker multi-stage, clúster Docker Swarm en EC2, infraestructura como código con CloudFormation, cola SQS FIFO, función Lambda y API Gateway con API key y throttling.
 - **CI/CD completo** en GitHub Actions: build, tests, calidad, provisión de infraestructura, imágenes en ECR, despliegue y prueba de punta a punta.
 
+> **Contexto:** proyecto académico de Ingeniería en Informática (Duoc UC, octubre a diciembre de 2026), desarrollado en tres entregas (EP1 a EP3) y un examen final (EFT). La nube se levanta en AWS Academy Learner Lab, un laboratorio temporal, por lo que no hay una demo permanente en línea. Las siglas IE de las tablas son los indicadores de evaluación del curso.
+
 ![Arquitectura ExpressNow](docs/ExpressNow_Arquitectura.png)
 
 > El diagrama editable está en [`docs/ExpressNow_Arquitectura.drawio`](docs/ExpressNow_Arquitectura.drawio).
@@ -74,7 +76,8 @@ docker compose down               # detener (agrega -v para borrar los datos)
 9. [Endpoints](#endpoints)
 10. [Modelo de datos](#modelo-de-datos)
 11. [Manejo de errores](#manejo-de-errores)
-12. [Flujo de trabajo con Git](#flujo-de-trabajo-con-git)
+12. [Limitaciones conocidas](#limitaciones-conocidas)
+13. [Flujo de trabajo con Git](#flujo-de-trabajo-con-git)
 
 ---
 
@@ -157,7 +160,7 @@ expressnow-microservicios/
 ## Paso 1 · Clonar el repositorio
 
 ```bash
-git clone https://github.com/<usuario>/expressnow-microservicios.git
+git clone https://github.com/OneForOne-star/expressnow-microservicios.git
 cd expressnow-microservicios
 ```
 
@@ -399,6 +402,13 @@ Todos los servicios responden los errores con el mismo formato:
 | 405 | Método HTTP no soportado en la ruta |
 | 409 | Regla de negocio (email duplicado, transición de estado inválida, eliminar con dependencias activas) |
 | 500 | Error no controlado (se registra en el log) |
+
+## Limitaciones conocidas
+
+- **Sin sesiones por usuario:** el login valida las credenciales, pero no entrega un token. API Gateway exige una API key para entrar, y los servicios no distinguen qué puede hacer cada tipo de usuario. El siguiente paso sería emitir un JWT en `ms-usuarios` y validarlo en cada servicio.
+- **Sin interfaz gráfica:** la API se prueba con Postman o Swagger UI.
+
+---
 
 ## Flujo de trabajo con Git
 
